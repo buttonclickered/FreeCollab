@@ -1,6 +1,6 @@
 {
-	"geode": "5.11.1",
-	"gd": { "win": "2.2081", "android": "2.2081" },
+	"geode": "6.0.0",
+	"gd": { "win": "2.2091", "android": "2.2091" },
 	"id": "mint.freecollab",
 	"name": "FreeCollab",
 	"version": "v0.3.0",
