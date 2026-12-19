@@ -1,3 +1,11 @@
+## v0.4.0
+- New collab levels: Collab > "New collab level" lets you name a level, give it a description and an optional password. It shows highlighted (blue, with a COLLAB tag) in your level list. Friends join with the name + password.
+- Anyone in a collab level can change its name and description (Collab > Name / description). Everyone gets the change next time they join. The owner doesn't need to be online.
+- Level settings (start speed, gamemode, background, colors...) are now copied to people who join a room.
+- Fixed objects being doubled when you join or rejoin a room with your own level: your objects are now matched to the room's before anything is uploaded.
+- Backups: a copy of the level is saved on your computer every couple of minutes, and right before other players' objects are merged into your level. Collab > Backups opens the folder.
+- Note: passwords only make a room's code impossible to guess. Real roles (co-owner, editor, viewer) are not in yet.
+
 ## v0.3.2
 - Fixed a crash when pressing Join: the popup is now closed a moment after the button press instead of during it.
 

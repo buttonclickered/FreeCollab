@@ -10,6 +10,14 @@ Edit a Geometry Dash level together with friends, in real time.
 
 Use a long, unique room code. Anyone who knows it can join.
 
+## Collab levels
+Press **New collab level** to make a named level with a description and an optional password. It appears highlighted in your level list. Give friends the **name and password** and they press **Join**. Anyone in the level can change its name and description with **Name / description**; the owner doesn't need to be online for others to edit.
+
+When someone joins, they also get the level's settings (start speed, gamemode, background, colors).
+
+## Backups
+A copy of your level is saved on your own computer every couple of minutes, and just before other players' objects are merged into your level. Press **Backups** to open the folder (the 30 newest per level are kept). Each file is the level as text.
+
 ## Rooms and levels
 A room belongs to one level. The first person to join claims the room for the level they have open, identified by its name.
 
@@ -26,4 +34,4 @@ If the room already has objects but its host is on an older version of the mod, 
 - The mod rejoins your last room automatically when you open that room's level.
 
 ## Privacy
-FreeCollab sends your level's object data, your level's name, your room code, and a random client id to an online server run by the mod's developer so other people in the room can see your edits. Rooms are not private or password protected. Don't use it on levels you want to keep secret.
+FreeCollab sends your level's object data, your level's name, your room code, and a random client id to an online server run by the mod's developer so other people in the room can see your edits. A password only makes a room's code impossible to guess. It is not real protection, so don't use FreeCollab on levels you want to keep secret.

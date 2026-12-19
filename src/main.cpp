@@ -12,6 +12,12 @@
 // is on an older version), the joiner gets their own blank "Collab - <room>" level, so
 // only the person joining has to update.
 //
+// Collab levels: "New collab level" makes a named level (with description and optional
+// password) that shows highlighted in your level list. Friends join with the name + password.
+// Level settings (speed, gamemode, colors...) are shared when someone joins a room.
+// A copy of the level is saved on every player's computer every couple of minutes
+// (and just before another player's objects are merged in): Collab > Backups opens the folder.
+//
 // Sync: every second we push local changes to Supabase and pull other people's changes.
 // Remote changes never touch an object you currently have selected (that used to crash);
 // they are held back and applied as soon as you deselect it.
@@ -20,15 +26,22 @@
 #include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/modify/EditorPauseLayer.hpp>
 #include <Geode/modify/GameObject.hpp>
+#include <Geode/modify/LevelCell.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <Geode/utils/web.hpp>
 #include <Geode/utils/async.hpp>
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <random>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace geode::prelude;
@@ -74,6 +87,33 @@ static std::string jsonEscape(std::string const& in) {
         }
     }
     return out;
+}
+
+// Stable (platform independent) 64-bit hash, used to turn "name + password" into a room key.
+static std::string fnvHex(std::string const& in) {
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : in) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return fmt::format("{:016x}", h);
+}
+
+// With a password the room key is the name plus a hash of name+password, so the password
+// itself is never stored and the key can't be guessed from the name alone.
+// With no password it is just the (sanitized) name, which keeps old plain room codes working.
+static std::string roomKeyFor(std::string const& name, std::string const& password) {
+    auto base = sanitize(name);
+    for (auto& c : base) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (base.empty() || password.empty()) return base;
+    return base + "-" + fnvHex("fc1|" + base + "|" + password) + fnvHex("fc2|" + password + "|" + base);
+}
+
+static std::string oneLine(std::string in) {
+    for (auto& c : in) {
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    }
+    return in;
 }
 
 static std::string baseUrl() {
@@ -132,6 +172,14 @@ namespace {
         std::unordered_map<std::string, std::string> pending;
         // uid -> remote change waiting for the local user to deselect the object
         std::unordered_map<std::string, Deferred> deferred;
+        // false until we've matched our own objects against what the room already has.
+        // Nothing is uploaded before that, otherwise every object would be added twice.
+        bool reconciled = false;
+        // level settings (speed, gamemode, colors...) as last seen, to spot changes
+        std::string lastSettings;
+        bool settingsReady = false;
+        std::chrono::steady_clock::time_point lastBackup{};
+        size_t lastBackupHash = 0;
     };
     SyncState S;
     async::TaskHolder<web::WebResponse> pushHolder;
@@ -139,6 +187,10 @@ namespace {
     async::TaskHolder<web::WebResponse> metaHolder;
     async::TaskHolder<web::WebResponse> metaWriteHolder;
     async::TaskHolder<web::WebResponse> probeHolder;
+    async::TaskHolder<web::WebResponse> infoHolder;
+    async::TaskHolder<web::WebResponse> settingsHolder;
+    async::TaskHolder<web::WebResponse> infoGetHolder;
+    async::TaskHolder<web::WebResponse> settingsGetHolder;
 }
 
 // The crash on joining happened while the editor was still setting itself up (it was
@@ -153,6 +205,11 @@ static bool editorAlive() {
     return std::chrono::steady_clock::now() - S.lastTick < std::chrono::seconds(5);
 }
 
+static std::string levelNameOf(LevelEditorLayer* editor) {
+    if (!editor || !editor->m_level) return "";
+    return std::string(editor->m_level->m_levelName);
+}
+
 static void resetSync() {
     pushHolder.cancel();
     pullHolder.cancel();
@@ -161,17 +218,156 @@ static void resetSync() {
     S.synced.clear();
     S.pending.clear();
     S.deferred.clear();
+    S.reconciled = false;
+    S.settingsReady = false;
+    S.lastSettings.clear();
+}
+
+// ---------- small room-info rows (level name, description, level settings) ----------
+
+// Read one row of a room's "~meta" room. done(ok, exists, data)
+static void fetchMeta(
+    async::TaskHolder<web::WebResponse>& holder,
+    std::string const& room, std::string const& uid,
+    std::function<void(bool, bool, std::string)> done
+) {
+    auto url = fmt::format(
+        "{}?room=eq.{}&uid=eq.{}&select=data&limit=1",
+        baseUrl(), room + "~meta", uid
+    );
+    holder.spawn(
+        makeRequest().get(url),
+        [done](web::WebResponse res) {
+            if (!res.ok()) {
+                done(false, false, "");
+                return;
+            }
+            auto json = res.json().unwrapOr(matjson::Value());
+            if (json.isArray()) {
+                for (auto const& row : json) {
+                    done(true, true, row["data"].asString().unwrapOr(""));
+                    return;
+                }
+            }
+            done(true, false, "");
+        }
+    );
+}
+
+// Write one row of a room's "~meta" room. overwrite=false keeps an existing row.
+static void putMeta(
+    async::TaskHolder<web::WebResponse>& holder,
+    std::string const& room, std::string const& uid, std::string const& data,
+    bool overwrite, std::function<void(bool)> done = {}
+) {
+    auto body = fmt::format(
+        R"([{{"room":"{}","uid":"{}","data":"{}","deleted":false,"author":"{}"}}])",
+        jsonEscape(room + "~meta"), jsonEscape(uid), jsonEscape(data), S.clientId
+    );
+    auto req = makeRequest();
+    req.header(
+        "Prefer",
+        overwrite ? "resolution=merge-duplicates,return=minimal" : "resolution=ignore-duplicates,return=minimal"
+    );
+    req.bodyString(body);
+    holder.spawn(
+        req.post(baseUrl() + "?on_conflict=room,uid"),
+        [done](web::WebResponse res) {
+            if (!res.ok()) log::warn("FreeCollab meta write failed: {}", res.code());
+            if (done) done(res.ok());
+        }
+    );
+}
+
+static std::string settingsOf(LevelEditorLayer* editor) {
+    if (!editor || !editor->m_levelSettings) return "";
+    return std::string(editor->m_levelSettings->getSaveString());
+}
+
+// The room keeps the level's description as "<name>\n<description>".
+static void syncInfo(std::string const& room) {
+    fetchMeta(infoGetHolder, room, "info", [room](bool ok, bool exists, std::string data) {
+        if (!ok || !exists || room != S.room) return;
+        auto editor = LevelEditorLayer::get();
+        if (!editor || !editor->m_level) return;
+        auto nl = data.find('\n');
+        if (nl == std::string::npos) return;
+        auto desc = data.substr(nl + 1);
+        if (std::string(editor->m_level->m_levelDesc) != desc) editor->m_level->m_levelDesc = desc;
+    });
+}
+
+// ---------- local backups ----------
+
+static std::filesystem::path backupDir() {
+    return std::filesystem::path(Mod::get()->getSaveDir().string()) / "backups";
+}
+
+static std::string timestampNow() {
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#ifdef GEODE_IS_WINDOWS
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d_%H-%M-%S", &tm);
+    return buf;
+}
+
+// Whole level as text: settings header, then every object, each ending in ";".
+static std::string levelTextOf(LevelEditorLayer* editor) {
+    std::string out = settingsOf(editor) + ";";
+    for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) {
+        out += std::string(obj->getSaveString(editor));
+        out += ";";
+    }
+    return out;
+}
+
+static constexpr size_t BACKUPS_TO_KEEP = 30;
+
+// Save a copy of the level on THIS computer (only if it changed since the last copy).
+static void backupLevel(LevelEditorLayer* editor) {
+    if (!editor || !editor->m_objects || editor->m_objects->count() == 0) return;
+    auto text = levelTextOf(editor);
+    auto h = std::hash<std::string>{}(text);
+    if (h == S.lastBackupHash) return;
+    S.lastBackupHash = h;
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto dir = backupDir();
+    fs::create_directories(dir, ec);
+    auto name = sanitize(levelNameOf(editor));
+    if (name.empty()) name = "level";
+    auto file = dir / (name + "_" + timestampNow() + ".txt");
+    {
+        std::ofstream f(file, std::ios::binary);
+        if (!f) {
+            log::warn("FreeCollab: couldn't write backup {}", file.string());
+            return;
+        }
+        f << text;
+    }
+    std::vector<fs::path> mine;
+    for (auto const& entry : fs::directory_iterator(dir, ec)) {
+        if (entry.path().filename().string().rfind(name + "_", 0) == 0) mine.push_back(entry.path());
+    }
+    std::sort(mine.begin(), mine.end());
+    while (mine.size() > BACKUPS_TO_KEEP) {
+        fs::remove(mine.front(), ec);
+        mine.erase(mine.begin());
+    }
+    log::info("FreeCollab: backup saved ({} files kept for this level)", std::min(mine.size(), BACKUPS_TO_KEEP));
 }
 
 static void joinRoom(std::string const& room) {
     resetSync();
     S.room = room;
     Mod::get()->setSavedValue<std::string>("room-code", room);
-}
-
-static std::string levelNameOf(LevelEditorLayer* editor) {
-    if (!editor || !editor->m_level) return "";
-    return std::string(editor->m_level->m_levelName);
+    syncInfo(room);
 }
 
 // Is the editor pause menu open right now? Remote changes wait until it closes: joining
@@ -268,9 +464,61 @@ static void flushDeferred(LevelEditorLayer* editor, std::unordered_map<std::stri
     }
 }
 
+// "1,<type>,2,<x>,3,<y>" of a save string: identifies an object by type and position.
+static std::string objKey(std::string const& s) {
+    std::string type, x, y;
+    std::vector<std::string> t;
+    size_t start = 0;
+    while (start <= s.size()) {
+        auto end = s.find(',', start);
+        if (end == std::string::npos) end = s.size();
+        t.push_back(s.substr(start, end - start));
+        start = end + 1;
+    }
+    for (size_t i = 0; i + 1 < t.size(); i += 2) {
+        if (t[i] == "1") type = t[i + 1];
+        else if (t[i] == "2") x = t[i + 1];
+        else if (t[i] == "3") y = t[i + 1];
+    }
+    if (type.empty()) return "";
+    return type + "|" + x + "|" + y;
+}
+
+// Our own objects have no collab id yet (ids aren't saved in the level), so before the first
+// upload we match them to the objects the room already has. Matching ones just adopt the
+// room's id instead of being added a second time. Returns the uids that are fully handled.
+static std::unordered_set<std::string> reconcile(LevelEditorLayer* editor, matjson::Value const& rows) {
+    std::unordered_set<std::string> handled;
+    std::unordered_multimap<std::string, GameObject*> local;
+    for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) {
+        if (idOf(obj).empty()) local.emplace(objKey(std::string(obj->getSaveString(editor))), obj);
+    }
+    for (auto const& row : rows) {
+        auto uid = row["uid"].asString().unwrapOr("");
+        auto data = row["data"].asString().unwrapOr("");
+        if (uid.empty() || data.empty() || row["deleted"].asBool().unwrapOr(false)) continue;
+        auto key = objKey(data);
+        if (key.empty()) continue;
+        auto it = local.find(key);
+        if (it == local.end()) continue;
+        auto obj = it->second;
+        local.erase(it);
+        idOf(obj) = uid;
+        if (std::string(obj->getSaveString(editor)) == data) {
+            S.synced[uid] = data; // identical: nothing to do
+            handled.insert(uid);
+        }
+        // if it differs, the room's newer version replaces ours in the normal pass below
+    }
+    return handled;
+}
+
 // Returns how many rows the server sent.
 static size_t applyRemote(LevelEditorLayer* editor, matjson::Value const& rows) {
     if (!rows.isArray()) return 0;
+
+    std::unordered_set<std::string> handled;
+    if (!S.reconciled) handled = reconcile(editor, rows);
 
     auto byId = buildIndex(editor);
     size_t count = 0;
@@ -284,11 +532,14 @@ static size_t applyRemote(LevelEditorLayer* editor, matjson::Value const& rows) 
         long long seq = row["seq"].asInt().unwrapOr(0);
         if (seq > S.lastSeq) S.lastSeq = seq;
         if (uid.empty() || author == S.clientId) continue;
+        if (handled.count(uid)) continue;
 
         applyOne(editor, byId, uid, data, deleted);
     }
 
     flushDeferred(editor, byId);
+    // the first full pass over the room is done: from now on our changes can be uploaded
+    if (count < PULL_LIMIT) S.reconciled = true;
     return count;
 }
 
@@ -325,6 +576,10 @@ static void doPull() {
             if (!editorSettled()) return;
 
             auto json = res.json().unwrapOr(matjson::Value());
+            if (!S.reconciled) {
+                backupLevel(editor); // a copy of YOUR level from before the room's objects are merged in
+                S.lastBackup = std::chrono::steady_clock::now();
+            }
             auto n = applyRemote(editor, json);
             if (n > 0) log::info("FreeCollab: pulled {} rows, lastSeq now {}", n, S.lastSeq);
             if (n >= PULL_LIMIT) doPull(); // more rows waiting (big level): keep going
@@ -336,6 +591,7 @@ static void doPull() {
 
 static void doPush(LevelEditorLayer* editor) {
     if (S.pushInFlight) return;
+    if (!S.reconciled) return; // wait until we've matched our objects against the room's
 
     std::unordered_map<std::string, std::string> changes;
     std::unordered_map<std::string, bool> seen;
@@ -457,7 +713,7 @@ static void fetchRoomHasObjects(
 }
 
 // Claim a room for a level. If someone already claimed it, the server keeps theirs.
-static void claimRoom(std::string const& room, std::string const& levelName) {
+static void claimRoom(std::string const& room, std::string const& levelName, std::function<void(bool)> done = {}) {
     auto body = fmt::format(
         R"([{{"room":"{}","uid":"{}","data":"{}","deleted":false,"author":"{}"}}])",
         jsonEscape(metaRoom(room)), META_UID, jsonEscape(levelName), S.clientId
@@ -467,15 +723,100 @@ static void claimRoom(std::string const& room, std::string const& levelName) {
     req.bodyString(body);
     metaWriteHolder.spawn(
         req.post(baseUrl() + "?on_conflict=room,uid"),
-        [](web::WebResponse res) {
+        [done](web::WebResponse res) {
             if (!res.ok()) log::warn("FreeCollab room claim failed: {}", res.code());
+            if (done) done(res.ok());
         }
     );
 }
 
+// ---------- the player's collab levels (highlighted in the level list) ----------
+// Stored as lines of "room<TAB>level name" in one saved value.
+
+struct CollabEntry {
+    std::string room, name;
+};
+
+static std::vector<CollabEntry> loadCollabs() {
+    std::vector<CollabEntry> out;
+    auto raw = Mod::get()->getSavedValue<std::string>("collab-levels", "");
+    size_t start = 0;
+    while (start < raw.size()) {
+        auto end = raw.find('\n', start);
+        if (end == std::string::npos) end = raw.size();
+        auto line = raw.substr(start, end - start);
+        auto tab = line.find('\t');
+        if (tab != std::string::npos) out.push_back({line.substr(0, tab), line.substr(tab + 1)});
+        start = end + 1;
+    }
+    return out;
+}
+
+static void saveCollabs(std::vector<CollabEntry> const& list) {
+    std::string raw;
+    for (auto const& e : list) raw += e.room + "\t" + oneLine(e.name) + "\n";
+    Mod::get()->setSavedValue<std::string>("collab-levels", raw);
+}
+
+static void registerCollab(std::string const& room, std::string const& name) {
+    auto list = loadCollabs();
+    for (auto& e : list) {
+        if (e.room == room) {
+            e.name = name;
+            saveCollabs(list);
+            return;
+        }
+    }
+    list.push_back({room, name});
+    saveCollabs(list);
+}
+
+static bool isCollabName(std::string const& name) {
+    for (auto const& e : loadCollabs()) {
+        if (e.name == name) return true;
+    }
+    return false;
+}
+
+static bool isCollabRoom(std::string const& room) {
+    for (auto const& e : loadCollabs()) {
+        if (e.room == room) return true;
+    }
+    return false;
+}
+
+static GJGameLevel* findLocalLevel(std::string const& name) {
+    auto manager = LocalLevelManager::get();
+    if (!manager || !manager->m_localLevels) return nullptr;
+    for (auto lvl : CCArrayExt<GJGameLevel*>(manager->m_localLevels)) {
+        if (std::string(lvl->m_levelName) == name) return lvl;
+    }
+    return nullptr;
+}
+
+// Someone renamed the room's level: rename our local copy to match instead of making a new one.
+static void adoptRename(std::string const& room, std::string const& roomLevel) {
+    if (roomLevel.empty()) return;
+    auto list = loadCollabs();
+    for (auto& e : list) {
+        if (e.room != room || e.name == roomLevel) continue;
+        if (auto lvl = findLocalLevel(e.name)) {
+            if (!findLocalLevel(roomLevel)) lvl->m_levelName = roomLevel;
+        }
+        e.name = roomLevel;
+        saveCollabs(list);
+        return;
+    }
+}
+
+static std::string currentLevelName(std::string const& fallback) {
+    auto name = levelNameOf(LevelEditorLayer::get());
+    return name.empty() ? fallback : name;
+}
+
 // Leave this level (saving it first) and open the level the room belongs to,
 // creating it if this player doesn't have one with that name yet.
-static void openRoomLevel(std::string const& room, std::string const& levelName) {
+static void finishOpenRoomLevel(std::string const& room, std::string const& levelName, std::string const& header) {
     auto manager = LocalLevelManager::get();
     if (!manager || !manager->m_localLevels) {
         Notification::create("FreeCollab: couldn't access your levels", NotificationIcon::Error)->show();
@@ -498,13 +839,16 @@ static void openRoomLevel(std::string const& room, std::string const& levelName)
         target = GJGameLevel::create();
         target->m_levelName = levelName;
         target->m_levelType = GJLevelType::Editor;
+        // start with the room's level settings (speed, gamemode, colors...) but no objects
+        if (!header.empty()) target->m_levelString = ZipUtils::compressString(header + ";", false, 9, 0);
         manager->m_localLevels->insertObject(target, 0);
         created = true;
     } else if (levelName.rfind("Collab - ", 0) == 0) {
         // our own joiner copy: the room holds the real data, so start it blank again
         // (otherwise its old objects would be uploaded a second time)
-        target->m_levelString = "";
+        target->m_levelString = header.empty() ? std::string() : ZipUtils::compressString(header + ";", false, 9, 0);
     }
+    registerCollab(room, levelName); // shows up highlighted in the level list
 
     // Make sure nothing from the level we're leaving gets pushed into the room.
     // The new editor joins the saved room by itself once it has checked the level matches.
@@ -521,6 +865,13 @@ static void openRoomLevel(std::string const& room, std::string const& levelName)
     CCDirector::get()->replaceScene(
         CCTransitionFade::create(0.5f, LevelEditorLayer::scene(target, false))
     );
+}
+
+static void openRoomLevel(std::string const& room, std::string const& levelName) {
+    // grab the room's level settings first so the new copy starts with the same speed/colors/etc
+    fetchMeta(settingsGetHolder, room, "settings", [room, levelName](bool ok, bool exists, std::string data) {
+        finishOpenRoomLevel(room, levelName, (ok && exists) ? data : std::string());
+    });
 }
 
 // Player pressed Join.
@@ -540,7 +891,9 @@ static void beginJoin(std::string const& room) {
             return;
         }
         if (exists) {
-            if (roomLevel.empty() || roomLevel == myLevel) {
+            adoptRename(room, roomLevel);
+            auto me = currentLevelName(myLevel);
+            if (roomLevel.empty() || roomLevel == me) {
                 joinRoom(room);
                 Notification::create("FreeCollab: joined room " + room, NotificationIcon::Success)->show();
             } else {
@@ -559,6 +912,8 @@ static void beginJoin(std::string const& room) {
                 // brand new room: it belongs to the level we're in now
                 joinRoom(room);
                 claimRoom(room, myLevel);
+                auto header = settingsOf(LevelEditorLayer::get());
+                if (!header.empty()) putMeta(settingsHolder, room, "settings", header, true);
                 Notification::create("FreeCollab: created room " + room, NotificationIcon::Success)->show();
             } else if (myLevel == copyLevelName(room)) {
                 joinRoom(room);
@@ -580,7 +935,9 @@ static void autoJoin(std::string const& room, std::string const& myLevel) {
             Notification::create("FreeCollab: couldn't check room (offline?)", NotificationIcon::Error)->show();
             return;
         }
-        if (exists && (roomLevel.empty() || roomLevel == myLevel)) {
+        if (exists) adoptRename(room, roomLevel);
+        auto me = currentLevelName(myLevel);
+        if (exists && (roomLevel.empty() || roomLevel == me)) {
             joinRoom(room);
             Notification::create("FreeCollab: joined room " + room, NotificationIcon::Success)->show();
         } else if (exists) {
@@ -625,6 +982,24 @@ class $modify(CollabEditor, LevelEditorLayer) {
         doPush(this);
         doPull();
 
+        if (S.reconciled) {
+            auto now = std::chrono::steady_clock::now();
+            // keep a copy of the level on this computer every couple of minutes
+            if (now - S.lastBackup > std::chrono::seconds(120)) {
+                S.lastBackup = now;
+                backupLevel(this);
+            }
+            // level settings: remember what they are, and share them when they change
+            auto cur = settingsOf(this);
+            if (!S.settingsReady) {
+                S.lastSettings = cur;
+                S.settingsReady = true;
+            } else if (!cur.empty() && cur != S.lastSettings) {
+                S.lastSettings = cur;
+                putMeta(settingsHolder, S.room, "settings", cur, true);
+            }
+        }
+
         // apply held-back remote changes as soon as the object isn't selected any more
         if (!S.deferred.empty() && !pauseMenuOpen() && editorSettled()) {
             auto byId = buildIndex(this);
@@ -633,62 +1008,276 @@ class $modify(CollabEditor, LevelEditorLayer) {
     }
 };
 
-// ---------- UI: popup with room code ----------
+// ---------- creating / editing collab levels ----------
+
+static void createCollabLevel(std::string name, std::string desc, std::string pass) {
+    name = oneLine(name);
+    desc = oneLine(desc);
+    auto room = roomKeyFor(name, pass);
+    if (room.empty()) {
+        Notification::create("Give the level a name (letters or numbers)", NotificationIcon::Error)->show();
+        return;
+    }
+    if (findLocalLevel(name)) {
+        Notification::create("You already have a level with that name", NotificationIcon::Error)->show();
+        return;
+    }
+    Notification::create("FreeCollab: creating collab level...", NotificationIcon::Loading)->show();
+    int gen = ++S.joinGen;
+    fetchRoomLevel(room, [room, name, desc, gen](bool ok, bool exists, std::string) {
+        if (gen != S.joinGen) return;
+        if (!ok) {
+            Notification::create("FreeCollab: couldn't reach the server", NotificationIcon::Error)->show();
+            return;
+        }
+        if (exists) {
+            Notification::create("That name + password is already taken. Use Join instead.", NotificationIcon::Error)->show();
+            return;
+        }
+        auto manager = LocalLevelManager::get();
+        if (!manager || !manager->m_localLevels) {
+            Notification::create("FreeCollab: couldn't access your levels", NotificationIcon::Error)->show();
+            return;
+        }
+        if (auto editor = LevelEditorLayer::get()) editor->saveLevel();
+
+        auto level = GJGameLevel::create();
+        level->m_levelName = name;
+        level->m_levelDesc = desc;
+        level->m_levelType = GJLevelType::Editor;
+        manager->m_localLevels->insertObject(level, 0);
+        registerCollab(room, name);
+
+        // claim the room first, so the new editor finds it and joins by itself
+        claimRoom(room, name, [room, name, desc, level](bool claimed) {
+            if (!claimed) {
+                Notification::create("FreeCollab: couldn't create the room", NotificationIcon::Error)->show();
+                return;
+            }
+            putMeta(infoHolder, room, "info", name + "\n" + desc, true);
+            ++S.joinGen;
+            S.room.clear();
+            resetSync();
+            Mod::get()->setSavedValue<std::string>("room-code", room);
+            Notification::create("FreeCollab: created \"" + name + "\"", NotificationIcon::Success)->show();
+            CCDirector::get()->replaceScene(
+                CCTransitionFade::create(0.5f, LevelEditorLayer::scene(level, false))
+            );
+        });
+    });
+}
+
+// Change the name / description of the collab level we're in. Everyone gets it next time they join.
+static void saveCollabInfo(std::string name, std::string desc) {
+    name = oneLine(name);
+    desc = oneLine(desc);
+    auto editor = LevelEditorLayer::get();
+    if (S.room.empty() || !editor || !editor->m_level || !isCollabRoom(S.room)) {
+        Notification::create("Open a collab level and join it first", NotificationIcon::Error)->show();
+        return;
+    }
+    if (name.empty()) {
+        Notification::create("The level needs a name", NotificationIcon::Error)->show();
+        return;
+    }
+    auto old = levelNameOf(editor);
+    if (name != old && findLocalLevel(name)) {
+        Notification::create("You already have a level with that name", NotificationIcon::Error)->show();
+        return;
+    }
+    putMeta(metaWriteHolder, S.room, META_UID, name, true);
+    putMeta(infoHolder, S.room, "info", name + "\n" + desc, true);
+    editor->m_level->m_levelName = name;
+    editor->m_level->m_levelDesc = desc;
+    registerCollab(S.room, name);
+    Notification::create("FreeCollab: saved name and description", NotificationIcon::Success)->show();
+}
+
+// ---------- UI: popups ----------
+// Popups are closed a moment AFTER the button press, never inside it: the release of that
+// same touch would otherwise fall through to the editor underneath.
+
+class CreatePopup : public Popup {
+protected:
+    TextInput* m_name = nullptr;
+    TextInput* m_desc = nullptr;
+    TextInput* m_pass = nullptr;
+    bool m_closing = false;
+
+    bool init() {
+        if (!Popup::init(320.f, 290.f)) return false;
+        this->setTitle("New collab level");
+
+        m_name = TextInput::create(240.f, "level name", "bigFont.fnt");
+        m_name->setMaxCharCount(40);
+        m_mainLayer->addChildAtPosition(m_name, Anchor::Center, {0, 75});
+
+        m_desc = TextInput::create(240.f, "description", "bigFont.fnt");
+        m_desc->setMaxCharCount(140);
+        m_mainLayer->addChildAtPosition(m_desc, Anchor::Center, {0, 35});
+
+        m_pass = TextInput::create(240.f, "password (optional)", "bigFont.fnt");
+        m_pass->setPasswordMode(true);
+        m_pass->setFilter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_");
+        m_pass->setMaxCharCount(32);
+        m_mainLayer->addChildAtPosition(m_pass, Anchor::Center, {0, -5});
+
+        auto hint = CCLabelBMFont::create("Give friends the name + password", "chatFont.fnt");
+        hint->setScale(0.7f);
+        m_mainLayer->addChildAtPosition(hint, Anchor::Center, {0, -40});
+
+        auto btn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Create"), this, menu_selector(CreatePopup::onCreate)
+        );
+        m_buttonMenu->addChildAtPosition(btn, Anchor::Center, {0, -90});
+        return true;
+    }
+
+    void onCreate(CCObject*) {
+        if (m_closing) return;
+        m_closing = true;
+        this->runAction(CCSequence::create(
+            CCDelayTime::create(0.15f),
+            CCCallFunc::create(this, callfunc_selector(CreatePopup::finishLater)),
+            nullptr
+        ));
+    }
+
+    void finishLater() {
+        createCollabLevel(m_name->getString(), m_desc->getString(), m_pass->getString());
+        this->onClose(nullptr);
+    }
+
+public:
+    static CreatePopup* create() {
+        auto ret = new CreatePopup();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+};
+
+class InfoPopup : public Popup {
+protected:
+    TextInput* m_name = nullptr;
+    TextInput* m_desc = nullptr;
+    bool m_closing = false;
+
+    bool init() {
+        if (!Popup::init(320.f, 230.f)) return false;
+        this->setTitle("Name and description");
+
+        auto editor = LevelEditorLayer::get();
+        m_name = TextInput::create(240.f, "level name", "bigFont.fnt");
+        m_name->setMaxCharCount(40);
+        if (editor && editor->m_level) m_name->setString(std::string(editor->m_level->m_levelName));
+        m_mainLayer->addChildAtPosition(m_name, Anchor::Center, {0, 40});
+
+        m_desc = TextInput::create(240.f, "description", "bigFont.fnt");
+        m_desc->setMaxCharCount(140);
+        if (editor && editor->m_level) m_desc->setString(std::string(editor->m_level->m_levelDesc));
+        m_mainLayer->addChildAtPosition(m_desc, Anchor::Center, {0, 0});
+
+        auto btn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Save"), this, menu_selector(InfoPopup::onSave)
+        );
+        m_buttonMenu->addChildAtPosition(btn, Anchor::Center, {0, -55});
+        return true;
+    }
+
+    void onSave(CCObject*) {
+        if (m_closing) return;
+        m_closing = true;
+        this->runAction(CCSequence::create(
+            CCDelayTime::create(0.15f),
+            CCCallFunc::create(this, callfunc_selector(InfoPopup::finishLater)),
+            nullptr
+        ));
+    }
+
+    void finishLater() {
+        saveCollabInfo(m_name->getString(), m_desc->getString());
+        this->onClose(nullptr);
+    }
+
+public:
+    static InfoPopup* create() {
+        auto ret = new InfoPopup();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+};
 
 class CollabPopup : public Popup {
 protected:
-    TextInput* m_input = nullptr;
+    TextInput* m_name = nullptr;
+    TextInput* m_pass = nullptr;
     bool m_closing = false;
     std::string m_pendingRoom;
     bool m_pendingJoin = false;
 
+    CCMenuItemSpriteExtra* addButton(char const* label, float scale, SEL_MenuHandler cb, CCPoint pos) {
+        auto spr = ButtonSprite::create(label);
+        spr->setScale(scale);
+        auto btn = CCMenuItemSpriteExtra::create(spr, this, cb);
+        m_buttonMenu->addChildAtPosition(btn, Anchor::Center, pos);
+        return btn;
+    }
+
     bool init() {
-        if (!Popup::init(300.f, 180.f)) return false;
+        if (!Popup::init(320.f, 290.f)) return false;
         this->setTitle("FreeCollab");
 
-        auto info = CCLabelBMFont::create(
-            S.room.empty() ? "Not in a room" : ("In room: " + S.room).c_str(), "chatFont.fnt"
-        );
+        std::string status = "Not in a room";
+        if (!S.room.empty()) status = "In room: " + levelNameOf(LevelEditorLayer::get());
+        auto info = CCLabelBMFont::create(status.c_str(), "chatFont.fnt");
         info->setScale(0.8f);
-        m_mainLayer->addChildAtPosition(info, Anchor::Center, {0, 40});
+        m_mainLayer->addChildAtPosition(info, Anchor::Center, {0, 100});
 
-        m_input = TextInput::create(200.f, "room code", "bigFont.fnt");
-        m_input->setFilter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_");
-        m_input->setMaxCharCount(32);
-        m_input->setString(S.room);
-        m_mainLayer->addChildAtPosition(m_input, Anchor::Center, {0, 5});
+        m_name = TextInput::create(240.f, "level name (or room code)", "bigFont.fnt");
+        m_name->setMaxCharCount(40);
+        m_mainLayer->addChildAtPosition(m_name, Anchor::Center, {0, 62});
 
-        auto joinBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Join"), this, menu_selector(CollabPopup::onJoin)
-        );
-        m_buttonMenu->addChildAtPosition(joinBtn, Anchor::Bottom, {-50, 30});
+        m_pass = TextInput::create(240.f, "password (if it has one)", "bigFont.fnt");
+        m_pass->setPasswordMode(true);
+        m_pass->setFilter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_");
+        m_pass->setMaxCharCount(32);
+        m_mainLayer->addChildAtPosition(m_pass, Anchor::Center, {0, 22});
 
-        auto leaveBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Leave"), this, menu_selector(CollabPopup::onLeave)
-        );
-        m_buttonMenu->addChildAtPosition(leaveBtn, Anchor::Bottom, {50, 30});
-
+        addButton("Join", 0.9f, menu_selector(CollabPopup::onJoin), {-60, -20});
+        addButton("Leave", 0.9f, menu_selector(CollabPopup::onLeave), {60, -20});
+        addButton("New collab level", 0.8f, menu_selector(CollabPopup::onCreate), {0, -62});
+        addButton("Name / description", 0.65f, menu_selector(CollabPopup::onEditInfo), {-72, -102});
+        addButton("Backups", 0.65f, menu_selector(CollabPopup::onBackups), {88, -102});
         return true;
     }
 
-    void onJoin(CCObject*) {
-        auto room = sanitize(m_input->getString());
-        if (room.empty()) {
-            Notification::create("Type a room code first", NotificationIcon::Error)->show();
-            return;
-        }
-        // Do NOT close the popup or switch levels inside the button's own touch: the release
-        // of that same touch would fall through to the editor underneath and crash it.
-        // So just remember what to do and do it a moment later, once the touch is over.
-        if (m_closing) return;
-        m_closing = true;
-        m_pendingJoin = true;
-        m_pendingRoom = room;
+    void deferClose() {
         this->runAction(CCSequence::create(
             CCDelayTime::create(0.15f),
             CCCallFunc::create(this, callfunc_selector(CollabPopup::finishLater)),
             nullptr
         ));
+    }
+
+    void onJoin(CCObject*) {
+        auto room = roomKeyFor(m_name->getString(), m_pass->getString());
+        if (room.empty()) {
+            Notification::create("Type the level name (or room code) first", NotificationIcon::Error)->show();
+            return;
+        }
+        if (m_closing) return;
+        m_closing = true;
+        m_pendingJoin = true;
+        m_pendingRoom = room;
+        deferClose();
     }
 
     void finishLater() {
@@ -708,11 +1297,26 @@ protected:
         // stop rejoining this room automatically next time the editor opens
         Mod::get()->setSavedValue<std::string>("room-code", "");
         Notification::create("FreeCollab: left the room", NotificationIcon::Info)->show();
-        this->runAction(CCSequence::create(
-            CCDelayTime::create(0.15f),
-            CCCallFunc::create(this, callfunc_selector(CollabPopup::finishLater)),
-            nullptr
-        ));
+        deferClose();
+    }
+
+    void onCreate(CCObject*) {
+        CreatePopup::create()->show();
+    }
+
+    void onEditInfo(CCObject*) {
+        if (S.room.empty() || !isCollabRoom(S.room)) {
+            Notification::create("Join a collab level first", NotificationIcon::Error)->show();
+            return;
+        }
+        InfoPopup::create()->show();
+    }
+
+    void onBackups(CCObject*) {
+        std::error_code ec;
+        auto dir = backupDir();
+        std::filesystem::create_directories(dir, ec);
+        utils::file::openFolder(dir.string());
     }
 
 public:
@@ -724,6 +1328,28 @@ public:
         }
         delete ret;
         return nullptr;
+    }
+};
+
+// ---------- highlight collab levels in the level list ----------
+
+class $modify(CollabLevelCell, LevelCell) {
+    void loadLocalLevelCell() {
+        LevelCell::loadLocalLevelCell();
+        if (!m_level || !isCollabName(std::string(m_level->m_levelName))) return;
+        if (m_backgroundLayer && !m_backgroundLayer->getChildByID("collab-tint")) {
+            auto tint = CCLayerColor::create({60, 130, 255, 80});
+            tint->setID("collab-tint");
+            tint->setContentSize(m_backgroundLayer->getContentSize());
+            m_backgroundLayer->addChild(tint);
+        }
+        if (m_mainLayer && !m_mainLayer->getChildByID("collab-tag")) {
+            auto tag = CCLabelBMFont::create("COLLAB", "goldFont.fnt");
+            tag->setID("collab-tag");
+            tag->setScale(0.4f);
+            tag->setPosition({m_width - 40.f, m_height - 10.f});
+            m_mainLayer->addChild(tag);
+        }
     }
 };
 
