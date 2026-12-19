@@ -3,7 +3,7 @@
 	"gd": { "win": "2.2091", "android": "2.2091" },
 	"id": "mint.freecollab",
 	"name": "FreeCollab",
-	"version": "v0.3.0",
+	"version": "v0.3.1",
 	"developer": "mint",
 	"description": "Edit a level with friends at the same time. Open the editor pause menu and press Collab.",
 	"repository": "https://github.com/buttonclickered/FreeCollab",

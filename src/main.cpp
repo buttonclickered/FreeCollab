@@ -1,4 +1,4 @@
-// FreeCollab - live collaborative level editing for Geometry Dash (Geode v5 / GD 2.2081)
+// FreeCollab - live collaborative level editing for Geometry Dash (Geode v6 / GD 2.2091)
 //
 // UI: in the editor, open the pause menu and press the "Collab" button (bottom right).
 //     Type a room code, press Join. Everyone with the same code edits together.
@@ -7,6 +7,10 @@
 // (by level name). Anyone who joins from a different level gets that room's level opened
 // (or created, if they don't have one) so the host's objects load into a matching level,
 // and their own level is saved and left alone.
+//
+// If the room already has objects but nobody recorded a level for it (for example the host
+// is on an older version), the joiner gets their own blank "Collab - <room>" level, so
+// only the person joining has to update.
 //
 // Sync: every second we push local changes to Supabase and pull other people's changes.
 // Remote changes never touch an object you currently have selected (that used to crash);
@@ -120,6 +124,8 @@ namespace {
         int joinGen = 0; // bumped on every join/leave so stale network replies are ignored
         // last time the editor's sync timer fired; if it stops, the editor is gone
         std::chrono::steady_clock::time_point lastTick{};
+        // when this editor opened; remote objects are not built during the first moments
+        std::chrono::steady_clock::time_point editorOpened{};
         // uid -> last save string we know the server has (or applied locally); "" = deleted
         std::unordered_map<std::string, std::string> synced;
         // batch currently being pushed
@@ -132,6 +138,15 @@ namespace {
     async::TaskHolder<web::WebResponse> pullHolder;
     async::TaskHolder<web::WebResponse> metaHolder;
     async::TaskHolder<web::WebResponse> metaWriteHolder;
+    async::TaskHolder<web::WebResponse> probeHolder;
+}
+
+// The crash on joining happened while the editor was still setting itself up (it was
+// drawing a just-built object). So we give a freshly opened editor a few seconds to finish
+// before any remote object is built into it. Nothing is lost: lastSeq isn't advanced.
+static constexpr int SETTLE_SECONDS = 4;
+static bool editorSettled() {
+    return std::chrono::steady_clock::now() - S.editorOpened > std::chrono::seconds(SETTLE_SECONDS);
 }
 
 static bool editorAlive() {
@@ -157,6 +172,22 @@ static void joinRoom(std::string const& room) {
 static std::string levelNameOf(LevelEditorLayer* editor) {
     if (!editor || !editor->m_level) return "";
     return std::string(editor->m_level->m_levelName);
+}
+
+// Is the editor pause menu open right now? Remote changes wait until it closes: joining
+// always happens from that menu, and building objects while it is open is a likely crash.
+static bool pauseMenuOpen() {
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!scene || !scene->getChildren()) return false;
+    for (auto child : CCArrayExt<CCNode*>(scene->getChildren())) {
+        if (typeinfo_cast<EditorPauseLayer*>(child)) return true;
+        if (child->getChildren()) {
+            for (auto sub : CCArrayExt<CCNode*>(child->getChildren())) {
+                if (typeinfo_cast<EditorPauseLayer*>(sub)) return true;
+            }
+        }
+    }
+    return false;
 }
 
 // ---------- apply remote changes ----------
@@ -210,6 +241,7 @@ static bool applyOne(
         return true;
     }
 
+    log::info("FreeCollab: creating {} <- {}", uid, data.substr(0, 60));
     // API: createObjectsFromString(std::string const&, bool noUndo, bool noLimit) -> CCArray*
     auto created = editor->createObjectsFromString(data, true, true);
     if (created && created->count() > 0) {
@@ -287,9 +319,14 @@ static void doPull() {
             if (!editor || !editor->m_editorUI) return;
             // don't touch objects during a playtest; lastSeq isn't advanced, so we re-pull later
             if (editor->m_playbackMode == PlaybackMode::Playing) return;
+            // same for the pause menu; we re-pull after it closes
+            if (pauseMenuOpen()) return;
+            // and wait for a freshly opened editor to settle
+            if (!editorSettled()) return;
 
             auto json = res.json().unwrapOr(matjson::Value());
             auto n = applyRemote(editor, json);
+            if (n > 0) log::info("FreeCollab: pulled {} rows, lastSeq now {}", n, S.lastSeq);
             if (n >= PULL_LIMIT) doPull(); // more rows waiting (big level): keep going
         }
     );
@@ -355,6 +392,9 @@ static void doPush(LevelEditorLayer* editor) {
 
 // ---------- room <-> level matching ----------
 
+// Name of the blank level a joiner gets when the room has objects but no recorded level.
+static std::string copyLevelName(std::string const& room) { return "Collab - " + room; }
+
 // Ask the server which level a room belongs to.
 // done(ok, exists, levelName)
 static void fetchRoomLevel(
@@ -384,6 +424,34 @@ static void fetchRoomLevel(
                 }
             }
             done(true, exists, name);
+        }
+    );
+}
+
+// Does the room already have any objects in it? done(ok, hasObjects)
+static void fetchRoomHasObjects(
+    std::string const& room,
+    std::function<void(bool, bool)> done
+) {
+    auto url = fmt::format("{}?room=eq.{}&select=uid&limit=1", baseUrl(), room);
+    probeHolder.spawn(
+        makeRequest().get(url),
+        [done](web::WebResponse res) {
+            if (!res.ok()) {
+                log::warn("FreeCollab room check failed: {}", res.code());
+                done(false, false);
+                return;
+            }
+            auto json = res.json().unwrapOr(matjson::Value());
+            bool has = false;
+            if (json.isArray()) {
+                for (auto const& row : json) {
+                    (void)row;
+                    has = true;
+                    break;
+                }
+            }
+            done(true, has);
         }
     );
 }
@@ -432,6 +500,10 @@ static void openRoomLevel(std::string const& room, std::string const& levelName)
         target->m_levelType = GJLevelType::Editor;
         manager->m_localLevels->insertObject(target, 0);
         created = true;
+    } else if (levelName.rfind("Collab - ", 0) == 0) {
+        // our own joiner copy: the room holds the real data, so start it blank again
+        // (otherwise its old objects would be uploaded a second time)
+        target->m_levelString = "";
     }
 
     // Make sure nothing from the level we're leaving gets pushed into the room.
@@ -453,6 +525,10 @@ static void openRoomLevel(std::string const& room, std::string const& levelName)
 
 // Player pressed Join.
 static void beginJoin(std::string const& room) {
+    if (S.room == room) {
+        Notification::create("FreeCollab: you're already in this room", NotificationIcon::Info)->show();
+        return;
+    }
     auto myLevel = levelNameOf(LevelEditorLayer::get());
     int gen = ++S.joinGen;
     Notification::create("FreeCollab: checking room...", NotificationIcon::Loading)->show();
@@ -463,20 +539,35 @@ static void beginJoin(std::string const& room) {
             Notification::create("FreeCollab: couldn't reach the server", NotificationIcon::Error)->show();
             return;
         }
-        if (!exists) {
-            // brand new room: it belongs to the level we're in now
-            joinRoom(room);
-            claimRoom(room, myLevel);
-            Notification::create("FreeCollab: created room " + room, NotificationIcon::Success)->show();
+        if (exists) {
+            if (roomLevel.empty() || roomLevel == myLevel) {
+                joinRoom(room);
+                Notification::create("FreeCollab: joined room " + room, NotificationIcon::Success)->show();
+            } else {
+                openRoomLevel(room, roomLevel); // the room is for a different level
+            }
             return;
         }
-        if (roomLevel.empty() || roomLevel == myLevel) {
-            joinRoom(room);
-            Notification::create("FreeCollab: joined room " + room, NotificationIcon::Success)->show();
-            return;
-        }
-        // the room is for a different level
-        openRoomLevel(room, roomLevel);
+        // No level recorded: either a brand-new room, or one made by an older version.
+        fetchRoomHasObjects(room, [room, myLevel, gen](bool ok2, bool hasObjects) {
+            if (gen != S.joinGen) return;
+            if (!ok2) {
+                Notification::create("FreeCollab: couldn't reach the server", NotificationIcon::Error)->show();
+                return;
+            }
+            if (!hasObjects) {
+                // brand new room: it belongs to the level we're in now
+                joinRoom(room);
+                claimRoom(room, myLevel);
+                Notification::create("FreeCollab: created room " + room, NotificationIcon::Success)->show();
+            } else if (myLevel == copyLevelName(room)) {
+                joinRoom(room);
+                Notification::create("FreeCollab: joined room " + room, NotificationIcon::Success)->show();
+            } else {
+                // someone else's objects are in there: use a separate blank level, never ours
+                openRoomLevel(room, copyLevelName(room));
+            }
+        });
     });
 }
 
@@ -497,6 +588,10 @@ static void autoJoin(std::string const& room, std::string const& myLevel) {
                 "FreeCollab: room " + room + " is for level \"" + roomLevel + "\" - press Collab > Join to open it",
                 NotificationIcon::Info
             )->show();
+        } else if (myLevel == copyLevelName(room)) {
+            // our joiner copy of a room whose host never recorded a level
+            joinRoom(room);
+            Notification::create("FreeCollab: joined room " + room, NotificationIcon::Success)->show();
         }
     });
 }
@@ -511,6 +606,7 @@ class $modify(CollabEditor, LevelEditorLayer) {
         resetSync();
         S.room.clear();
         S.lastTick = std::chrono::steady_clock::now();
+        S.editorOpened = S.lastTick;
 
         this->schedule(schedule_selector(CollabEditor::collabTick), SYNC_INTERVAL);
 
@@ -530,7 +626,7 @@ class $modify(CollabEditor, LevelEditorLayer) {
         doPull();
 
         // apply held-back remote changes as soon as the object isn't selected any more
-        if (!S.deferred.empty()) {
+        if (!S.deferred.empty() && !pauseMenuOpen() && editorSettled()) {
             auto byId = buildIndex(this);
             flushDeferred(this, byId);
         }
