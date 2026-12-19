@@ -638,6 +638,9 @@ class $modify(CollabEditor, LevelEditorLayer) {
 class CollabPopup : public Popup {
 protected:
     TextInput* m_input = nullptr;
+    bool m_closing = false;
+    std::string m_pendingRoom;
+    bool m_pendingJoin = false;
 
     bool init() {
         if (!Popup::init(300.f, 180.f)) return false;
@@ -674,18 +677,42 @@ protected:
             Notification::create("Type a room code first", NotificationIcon::Error)->show();
             return;
         }
-        beginJoin(room);
+        // Do NOT close the popup or switch levels inside the button's own touch: the release
+        // of that same touch would fall through to the editor underneath and crash it.
+        // So just remember what to do and do it a moment later, once the touch is over.
+        if (m_closing) return;
+        m_closing = true;
+        m_pendingJoin = true;
+        m_pendingRoom = room;
+        this->runAction(CCSequence::create(
+            CCDelayTime::create(0.15f),
+            CCCallFunc::create(this, callfunc_selector(CollabPopup::finishLater)),
+            nullptr
+        ));
+    }
+
+    void finishLater() {
+        if (m_pendingJoin) {
+            m_pendingJoin = false;
+            beginJoin(m_pendingRoom);
+        }
         this->onClose(nullptr);
     }
 
     void onLeave(CCObject*) {
+        if (m_closing) return;
+        m_closing = true;
         ++S.joinGen; // ignore any join still in progress
         resetSync();
         S.room.clear();
         // stop rejoining this room automatically next time the editor opens
         Mod::get()->setSavedValue<std::string>("room-code", "");
         Notification::create("FreeCollab: left the room", NotificationIcon::Info)->show();
-        this->onClose(nullptr);
+        this->runAction(CCSequence::create(
+            CCDelayTime::create(0.15f),
+            CCCallFunc::create(this, callfunc_selector(CollabPopup::finishLater)),
+            nullptr
+        ));
     }
 
 public:

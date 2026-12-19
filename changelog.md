@@ -1,3 +1,6 @@
+## v0.3.2
+- Fixed a crash when pressing Join: the popup is now closed a moment after the button press instead of during it.
+
 ## v0.3.1
 - Only the person joining needs this version. If the room already has objects but the host is on an older version, you now get your own blank "Collab - <room>" level and the host's objects load into it, so your own level is never mixed in.
 - Remote changes now wait while the editor pause menu is open (joining always happens from that menu), which should stop crashes right after joining.
